@@ -64,12 +64,15 @@ from atm_zone_config import (
     RANDOM_STATE,
     REGION_LABELS,
     REGION_MODEL_OUTPUT_FILE,
+    RF_TUNED_PARAMS,
     TARGET,
     XGB_PARAMS,
     ZONE_LABELS,
     ZONE_MODEL_OUTPUT_FILE,
     ZONE_NAMES,
     ZONE_REGION,
+    build_model_pipeline,
+    grouped_feature_importances,
 )
 
 # Zone-model parameters, identical to xgboost_model.py: the objective and class
@@ -77,7 +80,7 @@ from atm_zone_config import (
 ZONE_XGB_PARAMS = {
     **XGB_PARAMS,
     "objective": "multi:softprob",
-    "num_class": 10,
+    "num_class": len(ZONE_NAMES),
     "eval_metric": "mlogloss",
 }
 
@@ -197,7 +200,7 @@ def cross_validate(params, X, y_fit, y_stratify, n_splits=5, n_repeats=2):
     total_fits = n_splits * n_repeats
     for fold, (train_idx, val_idx) in enumerate(splitter.split(X, y_stratify), start=1):
         repeat = (fold - 1) // n_splits + 1
-        model = XGBClassifier(**params)
+        model = build_model_pipeline(XGBClassifier(**params))
         model.fit(X.iloc[train_idx], y_fit.iloc[train_idx])
         y_pred = model.predict(X.iloc[val_idx])
         folds.append(
@@ -278,10 +281,9 @@ def save_confusion_heatmap(matrix, labels, title, path, figsize=(9, 7)):
 
 
 def save_feature_importance(model, path):
-    """Horizontal bar chart of the deployed model's feature importances."""
-    pairs = sorted(
-        zip(FEATURES, model.feature_importances_), key=lambda p: p[1]
-    )
+    """Horizontal bar chart of the deployed model's grouped feature importances."""
+    importances = grouped_feature_importances(model)
+    pairs = sorted(importances.items(), key=lambda p: p[1])
     names = [p[0] for p in pairs]
     values = [p[1] for p in pairs]
 
@@ -419,10 +421,7 @@ print("\nEvaluating deployed zone model on hold-out...")
 zone_metrics = score_block(
     y_test, zone_probs, ZONE_LABELS, N_ZONES, prefix="zone_"
 )
-zone_metrics["feature_importances"] = {
-    feature: float(importance)
-    for feature, importance in zip(FEATURES, zone_model.feature_importances_)
-}
+zone_metrics["feature_importances"] = grouped_feature_importances(zone_model)
 
 # ============================================================================
 # REGION MODEL (STAGE 1): FULL HOLD-OUT EVALUATION
@@ -447,19 +446,15 @@ random_accuracy = 1.0 / N_ZONES
 
 # Random Forest baseline: the exact configuration printed by
 # random_forest_model.py (default and grid-searched variants).
-rf_default = RandomForestClassifier(
-    n_estimators=100, random_state=RANDOM_STATE, class_weight="balanced"
+rf_default = build_model_pipeline(
+    RandomForestClassifier(
+        n_estimators=100, random_state=RANDOM_STATE, class_weight="balanced"
+    )
 )
 rf_default.fit(X_train, y_train)
 rf_default_probs = rf_default.predict_proba(X_test)
 
-rf_tuned = RandomForestClassifier(
-    n_estimators=200,
-    max_depth=10,
-    min_samples_split=5,
-    random_state=RANDOM_STATE,
-    class_weight="balanced",
-)
+rf_tuned = build_model_pipeline(RandomForestClassifier(**RF_TUNED_PARAMS))
 rf_tuned.fit(X_train, y_train)
 rf_tuned_probs = rf_tuned.predict_proba(X_test)
 

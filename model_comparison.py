@@ -12,7 +12,10 @@ from atm_zone_config import (
     FEATURES,
     TARGET,
     RANDOM_STATE,
+    RF_TUNED_PARAMS,
     XGB_PARAMS,
+    ZONE_NAMES,
+    build_model_pipeline,
 )
 
 
@@ -76,24 +79,20 @@ def main():
     print(f"Features      : {', '.join(FEATURES)}")
     print(f"Random seed   : {RANDOM_STATE}")
 
-    # Best Random Forest settings from your previous tuning.
-    rf_model = RandomForestClassifier(
-        n_estimators=100,
-        max_depth=10,
-        min_samples_split=2,
-        random_state=RANDOM_STATE,
-        class_weight="balanced",
-    )
+    # Shared tuned Random Forest baseline (same settings as evaluation_report.py).
+    rf_model = build_model_pipeline(RandomForestClassifier(**RF_TUNED_PARAMS))
 
     print("\nTraining tuned Random Forest...")
     rf_model.fit(X_train, y_train)
 
-    # Plain XGBoost using the shared project configuration.
-    xgb_model = XGBClassifier(
-        **XGB_PARAMS,
-        objective="multi:softprob",
-        num_class=10,
-        eval_metric="mlogloss",
+    # Plain XGBoost using the shared project configuration and preprocessing.
+    xgb_model = build_model_pipeline(
+        XGBClassifier(
+            **XGB_PARAMS,
+            objective="multi:softprob",
+            num_class=len(ZONE_NAMES),
+            eval_metric="mlogloss",
+        )
     )
 
     print("Training plain XGBoost...")

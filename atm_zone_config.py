@@ -12,6 +12,9 @@ Imported by:
 """
 
 import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
 
 # ============================================================================
 # PATHS AND SHARED SETTINGS
@@ -32,6 +35,15 @@ FEATURES = [
     "Time_of_Day_Code",
     "Amount_Bracket_Code",
 ]
+
+# Non-ordered categories (one-hot encoded) vs genuinely ordered feature
+# (kept numeric so Low < Medium < High < Very High is preserved).
+CATEGORICAL_FEATURES = [
+    "Fraud_Type_Code",
+    "Victim_District_Code",
+    "Time_of_Day_Code",
+]
+ORDINAL_FEATURES = ["Amount_Bracket_Code"]
 
 # The label (y): which of the 10 Jaipur ATM zones the money was withdrawn from
 TARGET = "Target_ATM_Zone_Code"
@@ -175,6 +187,16 @@ XGB_PARAMS = {
     "n_jobs": -1,  # use all CPU cores for a fast demo
 }
 
+# Shared tuned Random Forest baseline settings so model_comparison.py and
+# evaluation_report.py report identical numbers.
+RF_TUNED_PARAMS = {
+    "n_estimators": 200,
+    "max_depth": 10,
+    "min_samples_split": 5,
+    "random_state": RANDOM_STATE,
+    "class_weight": "balanced",
+}
+
 
 # ============================================================================
 # DATA LEAKAGE GUARD
@@ -263,3 +285,61 @@ def as_feature_row(input_features):
         )
 
     return row
+
+
+def make_preprocessor():
+    """
+    Build a ColumnTransformer that one-hot encodes the three non-ordered
+    features (fraud type, victim district, time of day) and keeps the ordered
+    amount bracket as a number.
+    """
+    return ColumnTransformer(
+        transformers=[
+            (
+                "cat",
+                OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+                CATEGORICAL_FEATURES,
+            ),
+            ("ord", "passthrough", ORDINAL_FEATURES),
+        ]
+    )
+
+
+def build_model_pipeline(estimator):
+    """Wrap any sklearn-compatible classifier with the shared preprocessor."""
+    return Pipeline(
+        steps=[
+            ("preprocess", make_preprocessor()),
+            ("model", estimator),
+        ]
+    )
+
+
+def grouped_feature_importances(model):
+    """
+    Return feature importances aggregated back to the 4 original FEATURES.
+
+    Works for both a fitted Pipeline built by build_model_pipeline() (sums
+    each original feature's one-hot column importances) and a bare estimator.
+    """
+    if hasattr(model, "named_steps") and "preprocess" in model.named_steps:
+        estimator = model.named_steps["model"]
+        preprocessor = model.named_steps["preprocess"]
+        ohe = preprocessor.named_transformers_["cat"]
+        raw_importances = estimator.feature_importances_
+
+        grouped = {}
+        index = 0
+        for feature, categories in zip(CATEGORICAL_FEATURES, ohe.categories_):
+            count = len(categories)
+            grouped[feature] = float(raw_importances[index : index + count].sum())
+            index += count
+        for feature in ORDINAL_FEATURES:
+            grouped[feature] = float(raw_importances[index])
+            index += 1
+        return {feature: grouped[feature] for feature in FEATURES}
+
+    return {
+        feature: float(importance)
+        for feature, importance in zip(FEATURES, model.feature_importances_)
+    }

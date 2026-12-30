@@ -50,6 +50,7 @@ from atm_zone_config import (
     ZONE_NAMES,
     ZONE_REGION,
     as_feature_row,
+    build_model_pipeline,
     compute_sample_weights,
 )
 
@@ -198,202 +199,202 @@ def predict_top_3_zones_with_region(zone_model, region_model, input_features, to
     }
 
 
-# ============================================================================
-# LOAD, MAP ZONES TO REGIONS, SPLIT
-# ============================================================================
-print("Predictive Analytics Framework for Cybercrime Complaints")
-print("STAGE 1 - CASH-DRAINING REGION MODEL")
-print("=" * 70)
+def main():
+    # ========================================================================
+    # LOAD, MAP ZONES TO REGIONS, SPLIT
+    # ========================================================================
+    print("Predictive Analytics Framework for Cybercrime Complaints")
+    print("STAGE 1 - CASH-DRAINING REGION MODEL")
+    print("=" * 70)
 
-df = pd.read_csv(INPUT_FILE)
-X = df[FEATURES]
-y_zone = df[TARGET]
+    df = pd.read_csv(INPUT_FILE)
+    X = df[FEATURES]
+    y_zone = df[TARGET]
 
-# Regroup the 10 zone labels into 3 region labels. The zone column is untouched,
-# so the zone model in xgboost_model.py keeps working on the same dataset.
-y_region = y_zone.map(zone_to_region)
+    # Regroup the 10 zone labels into 3 region labels. The zone column is
+    # untouched, so the zone model in xgboost_model.py keeps working on the
+    # same dataset.
+    y_region = y_zone.map(zone_to_region)
 
-print(f"Dataset          : {INPUT_FILE}")
-print(f"Total complaints : {len(df)}")
-print(f"Features used    : {', '.join(FEATURES)}")
-print(f"Regions          : {len(REGION_NAMES)} (grouping the 10 ATM zones)")
-print("\nRegion definitions:")
-print(REGION_DESCRIPTION)
-print("\nComplaints per region:")
-for region_code in range(len(REGION_NAMES)):
-    count = int((y_region == region_code).sum())
-    print(f"  {region_code} {REGION_NAMES[region_code]:<26} {count:>5}  ({count / len(df) * 100:.1f}%)")
+    print(f"Dataset          : {INPUT_FILE}")
+    print(f"Total complaints : {len(df)}")
+    print(f"Features used    : {', '.join(FEATURES)}")
+    print(f"Regions          : {len(REGION_NAMES)} (grouping the {len(ZONE_NAMES)} ATM zones)")
+    print("\nRegion definitions:")
+    print(REGION_DESCRIPTION)
+    print("\nComplaints per region:")
+    for region_code in range(len(REGION_NAMES)):
+        count = int((y_region == region_code).sum())
+        print(f"  {region_code} {REGION_NAMES[region_code]:<26} {count:>5}  ({count / len(df) * 100:.1f}%)")
 
-# Same split settings as xgboost_model.py -- including stratifying on the ZONE
-# label -- so both stages are trained and scored against an identical test set.
-# Stratifying on the region instead would silently produce a different test
-# split and make the two scripts' numbers incomparable.
-# The return order matches the argument order below: X, y_region, y_zone.
-X_train, X_test, y_region_train, y_region_test, y_zone_train, y_zone_test = (
-    train_test_split(
-        X,
-        y_region,
-        y_zone,
-        test_size=0.20,
-        random_state=RANDOM_STATE,
-        stratify=y_zone,
+    # Same split settings as xgboost_model.py -- including stratifying on the
+    # ZONE label -- so both stages are trained and scored against an identical
+    # test set.
+    X_train, X_test, y_region_train, y_region_test, y_zone_train, y_zone_test = (
+        train_test_split(
+            X,
+            y_region,
+            y_zone,
+            test_size=0.20,
+            random_state=RANDOM_STATE,
+            stratify=y_zone,
+        )
     )
-)
 
-print(f"\nTraining samples : {len(X_train)}")
-print(f"Testing samples  : {len(X_test)}")
+    print(f"\nTraining samples : {len(X_train)}")
+    print(f"Testing samples  : {len(X_test)}")
 
+    # ========================================================================
+    # TRAIN THE TWO REGION MODELS
+    # ========================================================================
+    # XGBoost infers its own objective and class count here, since the label has
+    # three classes rather than ten.
+    print("\nTraining region model A (plain)...")
+    region_model_plain = build_model_pipeline(XGBClassifier(**XGB_PARAMS))
+    region_model_plain.fit(X_train, y_region_train)
 
-# ============================================================================
-# TRAIN THE TWO REGION MODELS
-# ============================================================================
-# XGBoost infers its own objective and class count here, since the label has
-# three classes rather than ten.
-print("\nTraining region model A (plain)...")
-region_model_plain = XGBClassifier(**XGB_PARAMS)
-region_model_plain.fit(X_train, y_region_train)
+    print("Training region model B (inverse-frequency weighted)...")
+    region_model_weighted = build_model_pipeline(XGBClassifier(**XGB_PARAMS))
+    region_model_weighted.fit(
+        X_train,
+        y_region_train,
+        model__sample_weight=compute_sample_weights(y_region_train),
+    )
 
-print("Training region model B (inverse-frequency weighted)...")
-region_model_weighted = XGBClassifier(**XGB_PARAMS)
-region_model_weighted.fit(
-    X_train, y_region_train, sample_weight=compute_sample_weights(y_region_train)
-)
+    accuracy_plain = evaluate_region_model(
+        region_model_plain, X_test, y_region_test, "REGION MODEL A - PLAIN (DEPLOYABLE)"
+    )
 
-accuracy_plain = evaluate_region_model(
-    region_model_plain, X_test, y_region_test, "REGION MODEL A - PLAIN (DEPLOYABLE)"
-)
+    # The weighted variant is trained and reported because it is the obvious
+    # thing to try against minority classes, but it is NOT shipped.
+    accuracy_weighted = evaluate_region_model(
+        region_model_weighted,
+        X_test,
+        y_region_test,
+        "REGION MODEL B - IMBALANCE WEIGHTED (COMPARISON ONLY)",
+        deployable=False,
+    )
 
-# The weighted variant is trained and reported because it is the obvious thing
-# to try against minority classes, but it is NOT shipped. Measured on the v2
-# dataset: it buys a little minority recall (region 2 recall 0.82 -> 0.87,
-# zone-level Jhotwara recall 0.32 -> 0.47) at the cost of precision (region 2
-# precision 0.81 -> 0.75, Jhotwara 0.55 -> 0.41) and 1-3 points of overall
-# accuracy. Since the product is a ranked shortlist a human acts on,
-# confidently wrong predictions are worse than a couple of recall points.
-accuracy_weighted = evaluate_region_model(
-    region_model_weighted,
-    X_test,
-    y_region_test,
-    "REGION MODEL B - IMBALANCE WEIGHTED (COMPARISON ONLY)",
-    deployable=False,
-)
-
-print(f"\n{'=' * 70}")
-print("REGION MODEL COMPARISON")
-print("=" * 70)
-print(f"  A - Plain (deployed)     accuracy {accuracy_plain:.4f}")
-print(f"  B - Weighted (rejected)  accuracy {accuracy_weighted:.4f}")
-print(
-    "  B is rejected on both accuracy and precision: it gains a few points of\n"
-    "  minority recall by flooding those classes with false positives, so a\n"
-    "  single complaint can come back confidently wrong."
-)
-print(f"  Selected for deployment: Model A (plain)")
-
-region_model = region_model_plain
-
-
-# ============================================================================
-# DOES STAGE 1 ACTUALLY HELP STAGE 2?
-# ============================================================================
-# Honest check rather than an assumed win. The region call is a confident,
-# interpretable statement for a control room, but it is not a large accuracy
-# gain over the zone shortlist on its own.
-print(f"\n{'=' * 70}")
-print("DOES THE REGION STAGE IMPROVE THE ZONE SHORTLIST?")
-print("=" * 70)
-
-region_of_each_zone = np.array([zone_to_region(z) for z in range(len(ZONE_NAMES))])
-truth = y_zone_test.to_numpy()
-
-zone_model = XGBClassifier(
-    **{**XGB_PARAMS, "objective": "multi:softprob", "num_class": 10}
-)
-zone_model.fit(X_train, y_zone_train)
-
-zone_probs = zone_model.predict_proba(X_test)
-region_probs = region_model.predict_proba(X_test)
-
-zone_only_hit = top_n_hit_rate(zone_probs, truth)
-combined_hit = top_n_hit_rate(zone_probs * region_probs[:, region_of_each_zone], truth)
-
-print(f"Zone shortlist alone            : {zone_only_hit:.4f}")
-print(f"Zone shortlist + region boost   : {combined_hit:.4f}   "
-      f"({(combined_hit - zone_only_hit) * 100:+.1f} points)")
-
-if combined_hit <= zone_only_hit:
+    print(f"\n{'=' * 70}")
+    print("REGION MODEL COMPARISON")
+    print("=" * 70)
+    print(f"  A - Plain (deployed)     accuracy {accuracy_plain:.4f}")
+    print(f"  B - Weighted (rejected)  accuracy {accuracy_weighted:.4f}")
     print(
-        "  -> The region stage does NOT improve the shortlist here.\n"
-        "     Its value is interpretability: an ~86%-accurate statement of which\n"
-        "     belt to search, which a flat 10-way probability list cannot give."
+        "  B is rejected on both accuracy and precision: it gains a few points of\n"
+        "  minority recall by flooding those classes with false positives, so a\n"
+        "  single complaint can come back confidently wrong."
     )
-else:
-    print("  -> The region stage helps, and also adds an interpretable region call.")
+    print("  Selected for deployment: Model A (plain)")
+
+    region_model = region_model_plain
+
+    # ========================================================================
+    # DOES STAGE 1 ACTUALLY HELP STAGE 2?
+    # ========================================================================
+    # Honest check rather than an assumed win. Reuse the saved zone model
+    # artifact when available instead of retraining a duplicate copy.
+    print(f"\n{'=' * 70}")
+    print("DOES THE REGION STAGE IMPROVE THE ZONE SHORTLIST?")
+    print("=" * 70)
+
+    region_of_each_zone = np.array([zone_to_region(z) for z in range(len(ZONE_NAMES))])
+    truth = y_zone_test.to_numpy()
+
+    if os.path.exists(ZONE_MODEL_OUTPUT_FILE):
+        zone_model = joblib.load(ZONE_MODEL_OUTPUT_FILE)["model"]
+        print(f"Loaded saved zone model: {ZONE_MODEL_OUTPUT_FILE}")
+    else:
+        print(
+            f"Saved zone model not found at {ZONE_MODEL_OUTPUT_FILE}; "
+            "training a temporary copy for comparison."
+        )
+        zone_model = build_model_pipeline(
+            XGBClassifier(
+                **{
+                    **XGB_PARAMS,
+                    "objective": "multi:softprob",
+                    "num_class": len(ZONE_NAMES),
+                    "eval_metric": "mlogloss",
+                }
+            )
+        )
+        zone_model.fit(X_train, y_zone_train)
+
+    zone_probs = zone_model.predict_proba(X_test)
+    region_probs = region_model.predict_proba(X_test)
+
+    zone_only_hit = top_n_hit_rate(zone_probs, truth)
+    combined_hit = top_n_hit_rate(zone_probs * region_probs[:, region_of_each_zone], truth)
+
+    print(f"Zone shortlist alone            : {zone_only_hit:.4f}")
+    print(f"Zone shortlist + region boost   : {combined_hit:.4f}   "
+          f"({(combined_hit - zone_only_hit) * 100:+.1f} points)")
+
+    if combined_hit <= zone_only_hit:
+        print(
+            "  -> The region stage does NOT improve the shortlist here.\n"
+            "     Its value is interpretability: an ~86%-accurate statement of which\n"
+            "     belt to search, which a flat 10-way probability list cannot give."
+        )
+    else:
+        print("  -> The region stage helps, and also adds an interpretable region call.")
+
+    # ========================================================================
+    # EXPORT FOR THE BACKEND
+    # ========================================================================
+    os.makedirs(os.path.dirname(REGION_MODEL_OUTPUT_FILE), exist_ok=True)
+
+    joblib.dump(
+        {
+            "model": region_model,
+            "region_names": REGION_NAMES,
+            "zone_region": ZONE_REGION,
+            "features": FEATURES,
+        },
+        REGION_MODEL_OUTPUT_FILE,
+    )
+
+    print(f"Trained region model saved to: {REGION_MODEL_OUTPUT_FILE}")
+
+    # ========================================================================
+    # TASK 2: TWO-STAGE TOP 3 PREDICTION DEMO
+    # ========================================================================
+    mock_complaint = {
+        "Fraud_Type_Code": 0,        # UPI Scam
+        "Victim_District_Code": 0,   # Jaipur
+        "Time_of_Day_Code": 1,       # Afternoon (logged 14:00)
+        "Amount_Bracket_Code": 1,    # Medium, 15k-50k (Rs 18,000)
+    }
+
+    print(f"\n{'=' * 70}")
+    print("TWO-STAGE TOP 3 PREDICTION (LIVE DEMO)")
+    print("=" * 70)
+    print("Mock complaint: 'UPI Scam, victim in Jaipur, reported at 14:00, Rs 18,000 lost'")
+    print(f"Engineered features: {mock_complaint}\n")
+
+    prediction = predict_top_3_zones_with_region(zone_model, region_model, mock_complaint)
+
+    print("\nStructured output for the API:")
+    print(f"  region: {prediction['region']} "
+          f"({prediction['region_probability']:.4f})")
+    for entry in prediction["top_zones"]:
+        print(f"  {entry['zone']}: {entry['combined_probability']:.4f}")
+
+    # ========================================================================
+    # DATA LEAKAGE GUARD
+    # ========================================================================
+    print(f"\n{'=' * 70}")
+    print("WHY TWO COLUMNS WERE DELIBERATELY LEFT OUT")
+    print("=" * 70)
+    for note in LEAKAGE_NOTES:
+        print(f"  - {note}")
+    print(
+        "\n  Both exist in the raw dataset and would appear to fix the accuracy\n"
+        "  problem overnight. Neither is available when a complaint is first\n"
+        "  reported, so training on either would inflate every number above."
+    )
 
 
-# ============================================================================
-# EXPORT FOR THE BACKEND
-# ============================================================================
-os.makedirs(os.path.dirname(REGION_MODEL_OUTPUT_FILE), exist_ok=True)
-
-joblib.dump(
-    {
-        "model": region_model,
-        "region_names": REGION_NAMES,
-        "zone_region": ZONE_REGION,
-        "features": FEATURES,
-    },
-    REGION_MODEL_OUTPUT_FILE,
-)
-
-print(f"Trained region model saved to: {REGION_MODEL_OUTPUT_FILE}")
-
-
-# ============================================================================
-# TASK 2: TWO-STAGE TOP 3 PREDICTION DEMO
-# ============================================================================
-# Mock complaint: "A Jaipur resident was targeted by a UPI scam and lost
-# Rs 18,000, reporting it at 14:00."
-#
-# This stays consistent with how the dataset was generated: dataset/dataset.py
-# gives UPI Scam a right-skewed loss profile (Rs 1,500-60,000, mode ~Rs 8,000)
-# with daytime complaint hours (08:00-23:00, peaking early afternoon), so
-# Rs 18,000 at 14:00 is a plausible large-loss daytime complaint. An earlier
-# demo used a night-time hour and an amount outside the UPI profile; the model
-# still returned confident output, so the demo would have looked plausible
-# while being meaningless.
-mock_complaint = {
-    "Fraud_Type_Code": 0,        # UPI Scam
-    "Victim_District_Code": 0,   # Jaipur
-    "Time_of_Day_Code": 1,       # Afternoon (logged 14:00)
-    "Amount_Bracket_Code": 1,    # Medium, 15k-50k (Rs 18,000)
-}
-
-print(f"\n{'=' * 70}")
-print("TWO-STAGE TOP 3 PREDICTION (LIVE DEMO)")
-print("=" * 70)
-print("Mock complaint: 'UPI Scam, victim in Jaipur, reported at 14:00, Rs 18,000 lost'")
-print(f"Engineered features: {mock_complaint}\n")
-
-prediction = predict_top_3_zones_with_region(zone_model, region_model, mock_complaint)
-
-print("\nStructured output for the API:")
-print(f"  region: {prediction['region']} "
-      f"({prediction['region_probability']:.4f})")
-for entry in prediction["top_zones"]:
-    print(f"  {entry['zone']}: {entry['combined_probability']:.4f}")
-
-
-# ============================================================================
-# DATA LEAKAGE GUARD
-# ============================================================================
-print(f"\n{'=' * 70}")
-print("WHY TWO COLUMNS WERE DELIBERATELY LEFT OUT")
-print("=" * 70)
-for note in LEAKAGE_NOTES:
-    print(f"  - {note}")
-print(
-    "\n  Both exist in the raw dataset and would appear to fix the accuracy\n"
-    "  problem overnight. Neither is available when a complaint is first\n"
-    "  reported, so training on either would inflate every number above."
-)
+if __name__ == "__main__":
+    main()

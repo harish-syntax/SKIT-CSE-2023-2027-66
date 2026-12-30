@@ -58,6 +58,7 @@ from atm_zone_config import (
     ZONE_NAMES,
     amount_bracket_code,
     as_feature_row,
+    build_model_pipeline,
     compute_sample_weights,
 )
 
@@ -71,7 +72,7 @@ from atm_zone_config import (
 ZONE_XGB_PARAMS = {
     **XGB_PARAMS,
     "objective": "multi:softprob",
-    "num_class": 10,
+    "num_class": len(ZONE_NAMES),
     "eval_metric": "mlogloss",
 }
 
@@ -182,91 +183,96 @@ def predict_top_3_zones(model, input_features):
     return results
 
 
-# ============================================================================
-# TASK 1: LOAD DATA, SPLIT, AND TRAIN
-# ============================================================================
+def main():
+    # ========================================================================
+    # TASK 1: LOAD DATA, SPLIT, AND TRAIN
+    # ========================================================================
 
-# Load the manually engineered dataset produced by feature_engineering.py
-df = pd.read_csv(INPUT_FILE)
+    # Load the manually engineered dataset produced by feature_engineering.py
+    df = pd.read_csv(INPUT_FILE)
 
-X = df[FEATURES]
-y = df[TARGET]
+    X = df[FEATURES]
+    y = df[TARGET]
 
-# 80/20 hold-out split. stratify=y keeps the same class proportions in both
-# halves, which matters because C-Scheme and Jagatpura are already the rarest.
-X_train, X_test, y_train, y_test = train_test_split(
-    X,
-    y,
-    test_size=0.20,
-    random_state=RANDOM_STATE,
-    stratify=y,
-)
+    # 80/20 hold-out split. stratify=y keeps the same class proportions in both
+    # halves, which matters because C-Scheme and Jagatpura are already the rarest.
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.20,
+        random_state=RANDOM_STATE,
+        stratify=y,
+    )
 
-# --- Model A: plain baseline -------------------------------------------------
-# Straightforward training, no adjustment for the class imbalance.
-model_plain = XGBClassifier(**ZONE_XGB_PARAMS)
-model_plain.fit(X_train, y_train)
+    # --- Model A: plain baseline --------------------------------------------
+    # Straightforward training, no adjustment for the class imbalance.
+    model_plain = build_model_pipeline(XGBClassifier(**ZONE_XGB_PARAMS))
+    model_plain.fit(X_train, y_train)
 
-# --- Model B: imbalance weighted -------------------------------------------
-# The dataset is skewed (C-Scheme ~235 rows vs ~580 for most zones), so this
-# variant up-weights rare zones to give them a fairer chance.
-model_weighted = XGBClassifier(**ZONE_XGB_PARAMS)
-model_weighted.fit(X_train, y_train, sample_weight=compute_sample_weights(y_train))
+    # --- Model B: imbalance weighted ----------------------------------------
+    # The dataset is skewed (C-Scheme ~235 rows vs ~580 for most zones), so this
+    # variant up-weights rare zones to give them a fairer chance.
+    model_weighted = build_model_pipeline(XGBClassifier(**ZONE_XGB_PARAMS))
+    model_weighted.fit(
+        X_train, y_train, model__sample_weight=compute_sample_weights(y_train)
+    )
 
-# Score both models on the untouched test set
-results_plain = evaluate(model_plain, X_test, y_test)
-results_weighted = evaluate(model_weighted, X_test, y_test)
+    # Score both models on the untouched test set
+    results_plain = evaluate(model_plain, X_test, y_test)
+    results_weighted = evaluate(model_weighted, X_test, y_test)
 
-# --- Pick the winner ---------------------------------------------------------
-# Top-3 hit rate is the primary decision metric (it is what patrol deployment
-# actually relies on), with overall accuracy as the tie-breaker.
-if (
-    results_weighted["top3_hit_rate"],
-    results_weighted["accuracy"],
-) > (results_plain["top3_hit_rate"], results_plain["accuracy"]):
-    best_model = model_weighted
-    best_model_name = "Model B (imbalance weighted)"
-else:
-    best_model = model_plain
-    best_model_name = "Model A (plain baseline)"
+    # --- Pick the winner ----------------------------------------------------
+    # Top-3 hit rate is the primary decision metric (it is what patrol deployment
+    # actually relies on), with overall accuracy as the tie-breaker.
+    if (
+        results_weighted["top3_hit_rate"],
+        results_weighted["accuracy"],
+    ) > (results_plain["top3_hit_rate"], results_plain["accuracy"]):
+        best_model = model_weighted
+        best_model_name = "Model B (imbalance weighted)"
+    else:
+        best_model = model_plain
+        best_model_name = "Model A (plain baseline)"
 
+    # ========================================================================
+    # EXPORT THE TRAINED MODEL FOR THE BACKEND API
+    # ========================================================================
+    # Saved as a dict rather than a bare estimator so the FastAPI service receives
+    # the code->name mapping and the feature order alongside the model. That keeps
+    # backend/app in sync with this file instead of duplicating the mapping.
+    os.makedirs(os.path.dirname(MODEL_OUTPUT_FILE), exist_ok=True)
 
-# ============================================================================
-# EXPORT THE TRAINED MODEL FOR THE BACKEND API
-# ============================================================================
-# Saved as a dict rather than a bare estimator so the FastAPI service receives
-# the code->name mapping and the feature order alongside the model. That keeps
-# backend/app in sync with this file instead of duplicating the mapping.
-os.makedirs(os.path.dirname(MODEL_OUTPUT_FILE), exist_ok=True)
+    # The selected variant's hold-out scores travel with the artifact, so whoever
+    # loads the model can see which version it is and what it scored.
+    best_results = (
+        results_weighted if best_model is model_weighted else results_plain
+    )
 
-# The selected variant's hold-out scores travel with the artifact, so whoever
-# loads the model can see which version it is and what it scored.
-best_results = (
-    results_weighted if best_model is model_weighted else results_plain
-)
-
-joblib.dump(
-    {
-        "model": best_model,
-        "zone_names": ZONE_NAMES,
-        "features": FEATURES,
-        "version": "1.0.0",
-        "model_name": best_model_name,
-        "trained_on": date.today().isoformat(),
-        "dataset": INPUT_FILE,
-        "random_state": RANDOM_STATE,
-        "metrics": {
-            "accuracy": best_results["accuracy"],
-            "top3_hit_rate": best_results["top3_hit_rate"],
+    joblib.dump(
+        {
+            "model": best_model,
+            "zone_names": ZONE_NAMES,
+            "features": FEATURES,
+            "version": "1.1.0",
+            "model_name": best_model_name,
+            "trained_on": date.today().isoformat(),
+            "dataset": INPUT_FILE,
+            "random_state": RANDOM_STATE,
+            "metrics": {
+                "accuracy": best_results["accuracy"],
+                "top3_hit_rate": best_results["top3_hit_rate"],
+            },
         },
-    },
-    MODEL_OUTPUT_FILE,
-)
+        MODEL_OUTPUT_FILE,
+    )
+
+    # ========================================================================
+    # TASK 2: ASK FOR A COMPLAINT AND SHOW THE TOP 3 ZONES
+    # ========================================================================
+    mock_complaint = read_complaint()
+
+    predict_top_3_zones(best_model, mock_complaint)
 
 
-# ============================================================================
-# TASK 2: ASK FOR A COMPLAINT AND SHOW THE TOP 3 ZONES
-# ============================================================================
-mock_complaint = read_complaint()
-
-predict_top_3_zones(best_model, mock_complaint)
+if __name__ == "__main__":
+    main()

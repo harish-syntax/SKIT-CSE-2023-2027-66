@@ -9,6 +9,8 @@ from atm_zone_config import (
     RANDOM_STATE,
     XGB_PARAMS,
     INPUT_FILE,
+    ZONE_NAMES,
+    build_model_pipeline,
 )
 
 
@@ -26,7 +28,14 @@ def main():
         stratify=y,
     )
 
-    model = XGBClassifier(**XGB_PARAMS)
+    model = build_model_pipeline(
+        XGBClassifier(
+            **XGB_PARAMS,
+            objective="multi:softprob",
+            num_class=len(ZONE_NAMES),
+            eval_metric="mlogloss",
+        )
+    )
     model.fit(X_train, y_train)
 
     predictions = model.predict(X_test)

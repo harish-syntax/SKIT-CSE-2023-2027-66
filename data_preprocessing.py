@@ -1,6 +1,8 @@
 import pandas as pd
 from pathlib import Path
 
+from atm_zone_config import DISTRICTS, FRAUD_TYPES, ZONE_LABELS
+
 
 INPUT_FILE = Path("dataset/jaipur_cybercrime_5000_detailed.csv")
 OUTPUT_FILE = Path("dataset/jaipur_cybercrime_cleaned.csv")
@@ -58,6 +60,20 @@ def clean_data(df):
 
     # Transaction amount must be positive
     df = df[df["Amount_INR"] > 0]
+
+    # Validate categorical values so typos/unknown labels are caught here
+    # instead of turning into silent NaNs during feature engineering.
+    valid_categories = {
+        "Fraud_Type": set(FRAUD_TYPES),
+        "Victim_District": set(DISTRICTS),
+        "Target_ATM_Zone": set(ZONE_LABELS),
+    }
+    for column, allowed in valid_categories.items():
+        invalid_mask = ~df[column].isin(allowed)
+        invalid_count = int(invalid_mask.sum())
+        if invalid_count > 0:
+            print(f"Dropping {invalid_count} row(s) with unknown {column}.")
+            df = df[~invalid_mask]
 
     return df
 
